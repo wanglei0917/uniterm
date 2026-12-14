@@ -39,6 +39,22 @@
           </span>
           <Database class="db-icon" :size="'0.875rem'" />
           <span class="db-name">{{ row.db.name }}</span>
+          <span
+            v-if="dbRowError(row.db)"
+            class="db-error"
+            :title="dbRowError(row.db)"
+            @click.stop
+          >
+            <CircleAlert :size="12" />
+          </span>
+          <button
+            v-if="dbRowError(row.db)"
+            class="db-retry"
+            :title="t('db.loadRetry')"
+            @click.stop="retryDb(row.db)"
+          >
+            <RefreshCw :size="12" />
+          </button>
         </div>
         <div
           v-else-if="row.kind === 'schema'"
@@ -231,7 +247,7 @@
 
 <script setup lang="ts">
 import { ref, watch, computed, nextTick, h } from 'vue'
-import { Database, Table, Eye, FolderOpen, ChevronRight, ChevronDown, RefreshCw, MoreHorizontal } from '@lucide/vue'
+import { Database, Table, Eye, FolderOpen, ChevronRight, ChevronDown, RefreshCw, MoreHorizontal, CircleAlert } from '@lucide/vue'
 import { useI18n } from '../i18n'
 import { ElMessageBox } from 'element-plus'
 import { GetDatabases, GetSchemas, GetTablePage, CreateDatabase, DropDatabase, DropSchema, CreateTable, DropTable, DropView, TruncateTable, CopyTable, GetDBCapabilities, DumpTable, SaveFileDialogFiltered, WriteFileBase64, OpenFileDialogFiltered, ReadFileBase64, ExecuteSQLScript } from '../../bindings/github.com/ys-ll/uniterm/app'
@@ -260,6 +276,10 @@ interface PagedList {
   loadedCount: number
   query: string
   requested: Set<number>
+  // Last load failure for this unit ("" = healthy). A fan-out database the
+  // session cannot reach (no CONNECT permission, dropped mid-browse) reports
+  // here instead of rendering as a silently empty tree.
+  loadError: string
 }
 
 interface SchemaUnit extends PagedList {
@@ -325,7 +345,7 @@ async function loadTree() {
     // （见 ensureDbExpanded）。需要改为默认展开时，把 expandedDbs 设为第一个节点
     // 并对该节点调用一次 fetchPage(0, INITIAL_PAGE) 即可。
     const fresh = (name: string): DbEntry =>
-      ({ name, tables: [], loaded: false, total: 0, loading: false, loadedCount: 0, query: '', requested: new Set(), schemas: null, schemasLoading: false, schemaUnits: null })
+      ({ name, tables: [], loaded: false, total: 0, loading: false, loadedCount: 0, query: '', requested: new Set(), loadError: '', schemas: null, schemasLoading: false, schemaUnits: null })
     databases.value = dbs.map((db: string) => fresh(db))
     expandedDbs.value = new Set()
     expandedSchemas.value = new Set()
@@ -369,6 +389,7 @@ async function fetchPage(unit: PagedList, offset: number, limit: number) {
   try {
     const [tables, total] = await GetTablePage(props.sessionId, unit.name, q, offset, limit)
     if (q !== unit.query) return // stale result from a previous search term
+    unit.loadError = ''
     unit.total = total
     ensureSized(unit, total)
     for (let i = 0; i < tables.length; i++) {
@@ -378,6 +399,7 @@ async function fetchPage(unit: PagedList, offset: number, limit: number) {
     unit.loaded = true
   } catch (e) {
     console.error('Failed to load table page:', e)
+    unit.loadError = errText(e)
   } finally {
     unit.loading = false
     if (q === unit.query) recomputeVisible()
@@ -437,25 +459,71 @@ async function rebuildDb(db: DbEntry) {
 }
 
 // loadSchemas fetches a database's schemas once and builds the second-level
-// list units. Empty/error → schema-less (or degraded) single-level tree.
+// list units. Empty/error → schema-less (or degraded) single-level tree. A
+// fetch failure is recorded on db.loadError so the node shows an error badge
+// with a retry instead of posing as an empty database — the difference
+// between "no CONNECT permission" and "no schemas" must be visible.
 async function loadSchemas(db: DbEntry) {
   if (db.schemas !== null || db.schemasLoading) return
   db.schemasLoading = true
+  db.loadError = ''
   try {
     const schemas = await GetSchemas(props.sessionId, db.name)
     db.schemas = schemas || []
     db.schemaUnits = (db.schemas || []).map(s => {
       const key = db.name + '.' + s
-      return { name: key, schema: s, tables: [], loaded: false, total: 0, loading: false, loadedCount: 0, query: searchQuery.value.trim(), requested: new Set() }
+      return { name: key, schema: s, tables: [], loaded: false, total: 0, loading: false, loadedCount: 0, query: searchQuery.value.trim(), requested: new Set(), loadError: '' }
     })
   } catch (e) {
     console.error('Failed to load schemas:', e)
+    db.loadError = errText(e)
     db.schemas = []
     db.schemaUnits = []
   } finally {
     db.schemasLoading = false
     recomputeVisible()
   }
+}
+
+// errText normalizes a binding rejection (Error instance or bare string) for
+// compact display in the node's error badge tooltip.
+function errText(e: unknown): string {
+  return (e instanceof Error ? e.message : String(e)).trim()
+}
+
+// dbRowError aggregates a database node's own load failure and any of its
+// schema units' failures into the single badge shown on the db row.
+function dbRowError(db: DbEntry): string {
+  if (db.loadError) return db.loadError
+  for (const su of db.schemaUnits || []) {
+    if (su.loadError) return su.loadError
+  }
+  return ''
+}
+
+// clearDbState drops every cached piece of a database node: after a load
+// failure nothing is trusted (the database may have been dropped server-side).
+function clearDbState(db: DbEntry) {
+  db.loadError = ''
+  db.schemas = null
+  db.schemaUnits = null
+  db.tables = []
+  db.total = 0
+  db.loaded = false
+  db.loadedCount = 0
+  db.requested.clear()
+}
+
+// retryDb reloads a failed database node from scratch: cached schema state is
+// dropped and the lazy backend connection is re-established.
+async function retryDb(db: DbEntry) {
+  clearDbState(db)
+  await loadSchemas(db)
+  if (db.loadError) return // connect still failing; badge stays, no table fetch
+  if (db.schemaUnits !== null && db.schemaUnits.length > 0) {
+    return // second level owns the table lists now
+  }
+  await resetDb(db)
 }
 
 function pageStart(idx: number) {
@@ -728,6 +796,10 @@ async function ensureDbExpanded(dbName: string) {
   if (db.schemas === null) {
     await loadSchemas(db)
   }
+  // A failed lazy connect (badge already on the node) stops here: falling
+  // through to the schema-less table fetch would just fail again on the same
+  // dead handle. Recovery is the node's explicit retry (retryDb).
+  if (db.loadError) return
   if (db.schemaUnits !== null && db.schemaUnits.length > 0) {
     return // second level owns the table lists now
   }
@@ -1576,6 +1648,31 @@ async function onCreateTable() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* Node-level failure badge + retry: a database the lazy fan-out connect
+   cannot reach (permissions, dropped mid-browse) shows these instead of
+   posing as an empty tree. */
+.db-error {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  color: var(--error);
+  cursor: default;
+}
+.db-retry {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding: 0.125rem;
+  border: none;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.db-retry:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 .table-item {
   display: flex;

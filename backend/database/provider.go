@@ -96,6 +96,32 @@ type Provider interface {
 	DropIndex(db *sql.DB, dbName, tableName string, idxName string, isPrimary bool, autoIncCols []string) error
 }
 
+// DatabaseFanout is an optional provider capability for wire protocols that
+// bind one connection to a single database (the PostgreSQL family). A session
+// of such a type can still expose the whole cluster by lazily opening one
+// physical handle per database (see session.DatabaseSession.DBFor). Providers
+// without it keep the single-handle model and rely on Dialect.PrepareConn to
+// switch databases on the fly.
+type DatabaseFanout interface {
+	// MaintenanceDB is the database a connection falls back to when the
+	// connection config leaves the database name empty.
+	MaintenanceDB() string
+}
+
+// FanoutMaintenanceDB reports whether dbType supports per-database handle
+// fan-out, and if so returns the maintenance database used when the
+// connection config leaves the database name empty.
+func FanoutMaintenanceDB(dbType string) (string, bool) {
+	p, err := NewProvider(dbType)
+	if err != nil {
+		return "", false
+	}
+	if f, ok := p.(DatabaseFanout); ok {
+		return f.MaintenanceDB(), true
+	}
+	return "", false
+}
+
 // AggregateStateRewriter is an optional capability for providers whose driver
 // cannot decode aggregate-state columns (clickhouse-go rejects
 // AggregateFunction(...)), so browsing such tables must replace SELECT * with

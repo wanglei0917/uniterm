@@ -123,7 +123,10 @@ tasks:
 
   create:nsis:installer:
     summary: Creates an NSIS installer
-    dir: build/windows/nsis
+    # This repo keeps its committed NSIS template in installer/ (only
+    # installer/project.nsi is tracked; see .gitignore), not the stock
+    # wails3 scaffold's nsis/ directory.
+    dir: build/windows/installer
     deps:
       - task: build
     preconditions:
@@ -131,7 +134,11 @@ tasks:
         msg: "INSTALL_SCOPE must be 'user' or 'machine', got '{{.INSTALL_SCOPE}}'"
     cmds:
       # Create the Microsoft WebView2 bootstrapper if it doesn't exist
-      - wails3 generate webview2bootstrapper -dir "{{.ROOT_DIR}}/build/windows/nsis"
+      - wails3 generate webview2bootstrapper -dir "{{.ROOT_DIR}}/build/windows/installer"
+      # project.nsi's OutFile is ..\..\bin\..., which lands in build/bin —
+      # a directory v3 never creates (it outputs to bin/). NSIS cannot
+      # create it, so pre-create it (mirrors .github/workflows/build.yml).
+      - mkdir -p "{{.ROOT_DIR}}/build/bin"
       - |
         {{if eq OS "windows"}}
         makensis {{if eq .INSTALL_SCOPE "user"}}-DWAILS_INSTALL_SCOPE=user -DREQUEST_EXECUTION_LEVEL=user {{end}}-DARG_WAILS_{{.ARG_FLAG}}_BINARY="{{.ROOT_DIR}}\{{.BIN_DIR}}\{{.APP_NAME}}.exe" project.nsi

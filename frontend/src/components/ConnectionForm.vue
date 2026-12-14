@@ -276,8 +276,8 @@
                 </div>
               </el-form-item>
             </template>
-            <el-form-item v-if="(form.type === 'database' && form.dbType !== 'rqlite' && form.dbType !== 'sqlite' && form.dbType !== 'redis' && form.dbType !== 'elasticsearch') || form.type === 'mongodb'" :label="form.type === 'database' && form.dbType === 'oracle' ? t('db.serviceName') : t('db.databases')" :required="requiresDbName(form.dbType) || (form.type === 'database' && form.dbType === 'oracle')">
-              <el-input v-model="form.dbName" :placeholder="form.type === 'database' && form.dbType === 'oracle' ? t('db.serviceNamePlaceholder') : t('db.databases')" />
+            <el-form-item v-if="(form.type === 'database' && form.dbType !== 'rqlite' && form.dbType !== 'sqlite' && form.dbType !== 'redis' && form.dbType !== 'elasticsearch') || form.type === 'mongodb'" :label="form.type === 'database' && form.dbType === 'oracle' ? t('db.serviceName') : t('db.databases')" :required="form.type === 'database' && form.dbType === 'oracle'">
+              <el-input v-model="form.dbName" :placeholder="form.type === 'database' && form.dbType === 'oracle' ? t('db.serviceNamePlaceholder') : (isPgFanoutDbType(form.dbType) ? t('db.pgDbNamePlaceholder') : t('db.databases'))" />
             </el-form-item>
             <el-form-item v-if="form.type === 'local' || form.type === 'wsl'" :label="t('conn.shell')">
               <el-select v-model="form.shellPath" filterable allow-create clearable>
@@ -1068,11 +1068,14 @@ const allSubTypes = computed((): Record<string, SubTypeInfo[]> => {
 
 const currentSubTypes = computed(() => allSubTypes.value[category.value] || allSubTypes.value.terminal)
 
-// PostgreSQL-family dbTypes bind a connection to a single database, so the
-// database field is required just like plain PostgreSQL.
-const pgFamilyDbTypes = ['postgres', 'kingbase', 'opengauss']
-function requiresDbName(dbType?: string): boolean {
-  return !!dbType && pgFamilyDbTypes.includes(dbType)
+// PostgreSQL-family dbTypes fan out across the whole cluster after connecting
+// (one lazy physical handle per database), so the database name is optional:
+// empty lands on the maintenance database ("postgres") and every other
+// database stays browsable. Keep this list in sync with the backend's
+// fan-out providers (DatabaseFanout / postgresProvider embedding).
+const pgFanoutDbTypes = ['postgres', 'kingbase', 'opengauss', 'greenplum', 'gbase8c', 'cockroachdb', 'yugabytedb', 'highgo', 'cloudberry', 'vastbase']
+function isPgFanoutDbType(dbType?: string): boolean {
+  return !!dbType && pgFanoutDbTypes.includes(dbType)
 }
 
 // ── SQL category's collapsed pinned row ──
@@ -2332,9 +2335,6 @@ function normalizeForm(): ConnectionConfig {
   if (normalized.type === 's3') {
     if (!normalized.user?.trim()) throw new Error('S3: Access Key is required')
     if (!normalized.password?.trim()) throw new Error('S3: Secret Key is required')
-  }
-  if (normalized.type === 'database' && requiresDbName(normalized.dbType) && !normalized.dbName?.trim()) {
-    throw new Error(t('db.pgDbNameRequired'))
   }
   if (normalized.type === 'database' && normalized.dbType === 'oracle' && !normalized.dbName?.trim()) {
     throw new Error(t('db.serviceNameRequired'))

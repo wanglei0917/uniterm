@@ -86,6 +86,13 @@ func splitDbNode(dbName string) (db, schema string) {
 	return db, schema
 }
 
+// SplitDBNode is the exported form of splitDbNode for callers outside this
+// package — the App layer resolves a fan-out handle from the database part
+// of a composite tree node ("shop.public" → "shop").
+func SplitDBNode(dbName string) (db, schema string) {
+	return splitDbNode(dbName)
+}
+
 // QualifyTable quotes a table identifier that may arrive schema-qualified
 // ("sales.employees" from the schema-grouped tree) or bare ("employees" from
 // the degraded flat listing). Dialects whose tables are never qualified keep
