@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"io"
+	"strings"
 	"sync"
 	"testing"
 
@@ -85,30 +87,31 @@ func TestPostgresDSNParsesWithPgx(t *testing.T) {
 	}
 }
 
-// TestPostgresSchemaCacheKey verifies the cache is keyed by "dbName.tableName"
-// so two tables in the same database have distinct entries, and the same
-// (dbName, tableName) tuple maps to the same SchemaResult pointer.
+// TestPostgresSchemaCacheKey verifies the cache is keyed per handle by
+// "dbName.tableName", so two tables on the same handle have distinct entries
+// and the same (handle, dbName, tableName) tuple maps to the same
+// SchemaResult pointer.
 func TestPostgresSchemaCacheKey(t *testing.T) {
-	// Use distinct keys to avoid stomping on entries left by other tests.
+	db := newCaptureDB(t)
+
 	const dbName = "test_cache_db_key"
 	const tbl1 = "users_key"
 	const tbl2 = "orders_key"
-
-	// Wipe any prior state for these keys so the test is hermetic.
-	postgresSchemaCache.Delete(dbName + "." + tbl1)
-	postgresSchemaCache.Delete(dbName + "." + tbl2)
+	cache := pgSchemaCacheFor(db)
+	cache.Delete(dbName + "." + tbl1)
+	cache.Delete(dbName + "." + tbl2)
 
 	r1 := &SchemaResult{Columns: []ColumnInfo{{Name: "id", Type: "int"}}}
 	r2 := &SchemaResult{Columns: []ColumnInfo{{Name: "qty", Type: "int"}}}
 
-	postgresSchemaCache.Store(dbName+"."+tbl1, r1)
-	postgresSchemaCache.Store(dbName+"."+tbl2, r2)
+	cache.Store(dbName+"."+tbl1, r1)
+	cache.Store(dbName+"."+tbl2, r2)
 
 	// Same key returns same pointer.
-	if got, ok := postgresSchemaCache.Load(dbName + "." + tbl1); !ok || got != r1 {
+	if got, ok := cache.Load(dbName + "." + tbl1); !ok || got != r1 {
 		t.Errorf("cache miss for %s.%s after Store", dbName, tbl1)
 	}
-	if got, ok := postgresSchemaCache.Load(dbName + "." + tbl2); !ok || got != r2 {
+	if got, ok := cache.Load(dbName + "." + tbl2); !ok || got != r2 {
 		t.Errorf("cache miss for %s.%s after Store", dbName, tbl2)
 	}
 
@@ -118,22 +121,54 @@ func TestPostgresSchemaCacheKey(t *testing.T) {
 	}
 
 	// Clean up so we don't leak across runs.
-	postgresSchemaCache.Delete(dbName + "." + tbl1)
-	postgresSchemaCache.Delete(dbName + "." + tbl2)
+	DropSchemaCache(db)
+}
+
+// TestPostgresSchemaCacheIsolatedByHandle locks the multi-session contract:
+// two handles (two sessions, or two fan-out databases) with identical
+// db.table keys never see each other's cached schema, and dropping one
+// handle's cache leaves the other's intact.
+func TestPostgresSchemaCacheIsolatedByHandle(t *testing.T) {
+	dbA := newCaptureDB(t)
+	dbB := newCaptureDB(t)
+
+	const key = "shop.users"
+	a := &SchemaResult{Columns: []ColumnInfo{{Name: "id", Type: "int"}}}
+	b := &SchemaResult{Columns: []ColumnInfo{{Name: "uuid", Type: "text"}}}
+	pgSchemaCacheFor(dbA).Store(key, a)
+	pgSchemaCacheFor(dbB).Store(key, b)
+
+	if got, _ := pgSchemaCacheFor(dbA).Load(key); got != a {
+		t.Errorf("handle A read %v, want its own entry", got)
+	}
+	if got, _ := pgSchemaCacheFor(dbB).Load(key); got != b {
+		t.Errorf("handle B read %v, want its own entry", got)
+	}
+
+	DropSchemaCache(dbA)
+	if _, ok := pgSchemaCacheFor(dbA).Load(key); ok {
+		t.Error("handle A entry should be gone after DropSchemaCache")
+	}
+	if got, ok := pgSchemaCacheFor(dbB).Load(key); !ok || got != b {
+		t.Errorf("handle B entry must survive DropSchemaCache(A): got=%v ok=%v", got, ok)
+	}
+	DropSchemaCache(dbB)
 }
 
 // TestPostgresSchemaCacheParallel exercises the cache under concurrent
-// Store / Load from many goroutines. With -race, this catches any
-// non-atomic access to the sync.Map itself or any unsynchronised
-// mutation of shared SchemaResult.
+// Store / Load from many goroutines on one handle. With -race, this catches
+// any non-atomic access to the sync.Maps or any unsynchronised mutation of
+// shared SchemaResult.
 func TestPostgresSchemaCacheParallel(t *testing.T) {
+	db := newCaptureDB(t)
 	const dbName = "test_cache_db_par"
 	const tbl = "users_par"
 	key := dbName + "." + tbl
-	postgresSchemaCache.Delete(key)
+	cache := pgSchemaCacheFor(db)
+	cache.Delete(key)
 
 	expected := &SchemaResult{Columns: []ColumnInfo{{Name: "id", Type: "int"}}}
-	postgresSchemaCache.Store(key, expected)
+	cache.Store(key, expected)
 
 	const N = 64
 	var wg sync.WaitGroup
@@ -142,7 +177,7 @@ func TestPostgresSchemaCacheParallel(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				if got, ok := postgresSchemaCache.Load(key); !ok || got != expected {
+				if got, ok := cache.Load(key); !ok || got != expected {
 					t.Errorf("concurrent Load returned %v ok=%v, want %v", got, ok, expected)
 					return
 				}
@@ -150,18 +185,20 @@ func TestPostgresSchemaCacheParallel(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	postgresSchemaCache.Delete(key)
+	DropSchemaCache(db)
 }
 
 // TestPostgresSchemaCacheSameTableParallel verifies the design intent of
-// F-115: parallel callers requesting the same (dbName, tableName) get
-// the same SchemaResult pointer. We simulate the post-GetTableSchema
-// cache write and confirm a parallel Load picks it up.
+// F-115: parallel callers requesting the same (dbName, tableName) on one
+// handle get the same SchemaResult pointer. We simulate the
+// post-GetTableSchema cache write and confirm a parallel Load picks it up.
 func TestPostgresSchemaCacheSameTableParallel(t *testing.T) {
+	db := newCaptureDB(t)
 	const dbName = "test_cache_db_same"
 	const tbl = "users_same"
 	key := dbName + "." + tbl
-	postgresSchemaCache.Delete(key)
+	cache := pgSchemaCacheFor(db)
+	cache.Delete(key)
 
 	expected := &SchemaResult{Indexes: []IndexInfo{{Name: "pk", IsPrimary: true}}}
 
@@ -175,9 +212,9 @@ func TestPostgresSchemaCacheSameTableParallel(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			if i%2 == 0 {
-				postgresSchemaCache.Store(key, expected)
+				cache.Store(key, expected)
 			} else {
-				if got, ok := postgresSchemaCache.Load(key); ok && got != expected {
+				if got, ok := cache.Load(key); ok && got != expected {
 					t.Errorf("got unexpected pointer %p (want %p)", got, expected)
 				}
 			}
@@ -186,10 +223,10 @@ func TestPostgresSchemaCacheSameTableParallel(t *testing.T) {
 	wg.Wait()
 
 	// Final value must be the one we stored.
-	if got, ok := postgresSchemaCache.Load(key); !ok || got != expected {
+	if got, ok := cache.Load(key); !ok || got != expected {
 		t.Errorf("final cache state: got=%v ok=%v, want %v", got, ok, expected)
 	}
-	postgresSchemaCache.Delete(key)
+	DropSchemaCache(db)
 }
 
 // captureDriver records statements at the driver boundary. Issue #1621 was a
@@ -431,6 +468,136 @@ func TestPostgresCRUDQualifiesCompositeNode(t *testing.T) {
 			}
 			if len(args) != 1 || len(args[0]) != tc.wantArgs {
 				t.Errorf("bound args = %v, want %d values", args, tc.wantArgs)
+			}
+		})
+	}
+}
+
+// rowsDriver is a minimal query-only fake driver: every QueryContext returns
+// the same fixed row set and records the SQL it was handed. Used to lock the
+// shape of dictionary queries (e.g. the pg_database listing) without a live
+// server.
+type rowsDriver struct {
+	mu      sync.Mutex
+	queries []string
+	cols    []string
+	rows    [][]driver.Value
+}
+
+func (d *rowsDriver) Open(string) (driver.Conn, error) { return &rowsConn{d: d}, nil }
+
+func (d *rowsDriver) snapshot() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.queries...)
+}
+
+type rowsConn struct{ d *rowsDriver }
+
+func (c *rowsConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("rows driver does not implement Prepare")
+}
+func (c *rowsConn) Close() error              { return nil }
+func (c *rowsConn) Begin() (driver.Tx, error) { return nil, errors.New("no tx") }
+
+func (c *rowsConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.d.mu.Lock()
+	c.d.queries = append(c.d.queries, query)
+	c.d.mu.Unlock()
+	return &rowsRows{d: c.d, idx: -1}, nil
+}
+
+type rowsRows struct {
+	d   *rowsDriver
+	idx int
+}
+
+func (r *rowsRows) Columns() []string { return r.d.cols }
+func (r *rowsRows) Close() error      { return nil }
+func (r *rowsRows) Next(dest []driver.Value) error {
+	r.idx++
+	if r.idx >= len(r.d.rows) {
+		return io.EOF
+	}
+	copy(dest, r.d.rows[r.idx])
+	return nil
+}
+
+var pgDatabasesRows = &rowsDriver{
+	cols: []string{"datname"},
+	rows: [][]driver.Value{{"appdb"}, {"postgres"}, {"analytics"}},
+}
+
+func init() {
+	sql.Register("uniterm-pg-rows", pgDatabasesRows)
+}
+
+// TestPostgresGetDatabasesListsCluster locks the multi-database browsing
+// contract: the listing must come from pg_database (whole cluster), exclude
+// templates and non-connectable databases, and map the datname column. The
+// pre-fanout behavior (current_database() only) would fail this test.
+func TestPostgresGetDatabasesListsCluster(t *testing.T) {
+	db, err := sql.Open("uniterm-pg-rows", "")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+
+	p := &postgresProvider{}
+	names, err := p.GetDatabases(db)
+	if err != nil {
+		t.Fatalf("GetDatabases: %v", err)
+	}
+	want := []string{"appdb", "postgres", "analytics"}
+	if len(names) != len(want) {
+		t.Fatalf("GetDatabases = %v, want %v", names, want)
+	}
+	for i := range want {
+		if names[i] != want[i] {
+			t.Fatalf("GetDatabases = %v, want %v", names, want)
+		}
+	}
+
+	queries := pgDatabasesRows.snapshot()
+	if len(queries) != 1 {
+		t.Fatalf("got %d queries, want 1: %q", len(queries), queries)
+	}
+	q := queries[0]
+	for _, fragment := range []string{"pg_database", "datistemplate", "datallowconn"} {
+		if !strings.Contains(q, fragment) {
+			t.Errorf("database listing query missing %q:\n%s", fragment, q)
+		}
+	}
+	if strings.Contains(q, "current_database()") {
+		t.Errorf("query still scoped to the connected database:\n%s", q)
+	}
+}
+
+// TestFanoutMaintenanceDB locks the fan-out capability mapping: the whole
+// PostgreSQL family (via postgresProvider embedding) supports per-database
+// handles with "postgres" as the maintenance database; single-handle types
+// and JDBC plugins must not report the capability.
+func TestFanoutMaintenanceDB(t *testing.T) {
+	cases := []struct {
+		dbType string
+		wantDB string
+		wantOK bool
+	}{
+		{"postgres", "postgres", true},
+		{"kingbase", "postgres", true},
+		{"cockroachdb", "postgres", true},
+		{"opengauss", "postgres", true},
+		{"mysql", "", false},
+		{"sqlite", "", false},
+		{"sqlserver", "", false},
+		{"no-such-type", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.dbType, func(t *testing.T) {
+			db, ok := FanoutMaintenanceDB(tc.dbType)
+			if ok != tc.wantOK || db != tc.wantDB {
+				t.Errorf("FanoutMaintenanceDB(%q) = (%q, %v), want (%q, %v)",
+					tc.dbType, db, ok, tc.wantDB, tc.wantOK)
 			}
 		})
 	}

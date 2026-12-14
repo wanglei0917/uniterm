@@ -19,16 +19,33 @@ import (
 
 type postgresProvider struct{}
 
-// postgresSchemaCache memoises GetTableSchema results per "dbName.tableName".
-// The schema-tree panel walks every table on every refresh; without this cache
-// each browse issues 3*N serial round-trips even when nothing changed.
-var postgresSchemaCache sync.Map
+// postgresSchemaCache memoises GetTableSchema results per (handle, table):
+// the outer key is the *sql.DB the query ran on, the inner key is
+// "dbName.tableName". Keying by handle isolates sessions — and, with
+// per-database fan-out handles, databases — from each other: two sessions on
+// different servers with identical db.table names can never see each other's
+// cached schema, which the old package-global "dbName.tableName" key allowed.
+// Entries live until DDL invalidates a table (invalidatePGSchemaCache) or the
+// session closes/evicts the handle (DropSchemaCache).
+var postgresSchemaCache sync.Map // *sql.DB → *sync.Map ("dbName.tableName" → *SchemaResult)
+
+func pgSchemaCacheFor(db *sql.DB) *sync.Map {
+	sub, _ := postgresSchemaCache.LoadOrStore(db, &sync.Map{})
+	return sub.(*sync.Map)
+}
 
 // invalidatePGSchemaCache drops the cached schema for one table so the next
 // GetTableSchema re-reads it — every DDL below (columns, indexes, keys) must
 // call this or the structure panel keeps showing the pre-DDL shape.
-func invalidatePGSchemaCache(dbName, tableName string) {
-	postgresSchemaCache.Delete(dbName + "." + tableName)
+func invalidatePGSchemaCache(db *sql.DB, dbName, tableName string) {
+	pgSchemaCacheFor(db).Delete(dbName + "." + tableName)
+}
+
+// DropSchemaCache releases every cached table schema associated with a
+// handle. Sessions call it when a handle is closed (Disconnect) or evicted
+// from the fan-out table, so stale entries never outlive their connection.
+func DropSchemaCache(db *sql.DB) {
+	postgresSchemaCache.Delete(db)
 }
 
 func init() {
@@ -68,6 +85,13 @@ func (p *postgresProvider) DriverName() string {
 	return "pgx"
 }
 
+// MaintenanceDB implements DatabaseFanout. The whole PostgreSQL family
+// (kingbase, cockroachdb, openGauss, ...) inherits it through struct
+// embedding, which is what lets their sessions fan out to sibling databases.
+func (p *postgresProvider) MaintenanceDB() string {
+	return "postgres"
+}
+
 
 // QualifyTable quotes a table identifier that may arrive schema-qualified
 // ("sales.orders" from the schema-grouped tree) or bare.
@@ -97,13 +121,21 @@ func (p *postgresProvider) PrepareExec(db execer, dbName string) error {
 
 // ── Schema discovery ──
 
-// GetDatabases returns only the currently connected database. A PostgreSQL
-// connection is bound to a single database and cannot query tables across
-// databases, so exposing the whole cluster would let users open other
-// databases and see "no tables". To browse a different database, open a new
-// connection with that database name.
+// GetDatabases lists every connectable database on the server. The session
+// layer opens each one lazily through its own physical handle (PostgreSQL
+// binds one connection to one database — see session.DatabaseSession.DBFor),
+// so exposing the whole cluster no longer strands the user on a node whose
+// tables can never load: expanding a node connects to it. Template databases
+// and databases with datallowconn = false can never be connected to and stay
+// hidden; anything else that rejects the login (e.g. a managed instance's
+// admin database) fails per-node at expansion time instead of being filtered
+// by a denylist that drifts with hosting providers.
 func (p *postgresProvider) GetDatabases(db *sql.DB) ([]string, error) {
-	results, err := queryStrings(db, "SELECT current_database() AS datname")
+	results, err := queryStrings(db, `
+		SELECT datname
+		FROM pg_database
+		WHERE NOT datistemplate AND datallowconn
+		ORDER BY datname`)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +281,8 @@ func pgListTablesPage(db *sql.DB, base string, baseArgs []any, next int, query s
 
 func (p *postgresProvider) GetTableSchema(db *sql.DB, dbName, tableName string) (*SchemaResult, error) {
 	cacheKey := dbName + "." + tableName
-	if cached, ok := postgresSchemaCache.Load(cacheKey); ok {
+	cache := pgSchemaCacheFor(db)
+	if cached, ok := cache.Load(cacheKey); ok {
 		return cached.(*SchemaResult), nil
 	}
 
@@ -377,7 +410,7 @@ func (p *postgresProvider) GetTableSchema(db *sql.DB, dbName, tableName string) 
 	}
 
 	result := &SchemaResult{Columns: columns, Indexes: indexes}
-	postgresSchemaCache.Store(cacheKey, result)
+	cache.Store(cacheKey, result)
 	return result, nil
 }
 
@@ -513,7 +546,7 @@ func (p *postgresProvider) AddColumn(db *sql.DB, dbName, tableName string, col C
 	if _, err := db.Exec(sql); err != nil {
 		return err
 	}
-	invalidatePGSchemaCache(dbName, tableName)
+	invalidatePGSchemaCache(db, dbName, tableName)
 	return nil
 }
 
@@ -563,7 +596,7 @@ func (p *postgresProvider) ModifyColumn(db *sql.DB, dbName, tableName string, co
 			return err
 		}
 	}
-	invalidatePGSchemaCache(dbName, tableName)
+	invalidatePGSchemaCache(db, dbName, tableName)
 	return nil
 }
 
@@ -572,7 +605,7 @@ func (p *postgresProvider) DropColumn(db *sql.DB, dbName, tableName, colName str
 	if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", p.Dialect().QualifyTable(tableName), q(colName))); err != nil {
 		return err
 	}
-	invalidatePGSchemaCache(dbName, tableName)
+	invalidatePGSchemaCache(db, dbName, tableName)
 	return nil
 }
 
@@ -601,7 +634,7 @@ func (p *postgresProvider) AddIndex(db *sql.DB, dbName, tableName string, idx In
 	if _, err := db.Exec(sql); err != nil {
 		return err
 	}
-	invalidatePGSchemaCache(dbName, tableName)
+	invalidatePGSchemaCache(db, dbName, tableName)
 	return nil
 }
 
@@ -611,13 +644,13 @@ func (p *postgresProvider) DropIndex(db *sql.DB, dbName, tableName, idxName stri
 		if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", p.Dialect().QualifyTable(tableName), q(idxName))); err != nil {
 			return err
 		}
-		invalidatePGSchemaCache(dbName, tableName)
+		invalidatePGSchemaCache(db, dbName, tableName)
 		return nil
 	}
 	if _, err := db.Exec(fmt.Sprintf("DROP INDEX %s", q(idxName))); err != nil {
 		return err
 	}
-	invalidatePGSchemaCache(dbName, tableName)
+	invalidatePGSchemaCache(db, dbName, tableName)
 	return nil
 }
 

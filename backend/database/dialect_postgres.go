@@ -23,6 +23,11 @@ func (d postgresDialect) Placeholder(index int) string {
 	return fmt.Sprintf("$%d", index)
 }
 
+// PrepareConn is a deliberate no-op: PostgreSQL has no connection-level
+// database switch (no USE equivalent), so correctness across databases is
+// guaranteed one layer up — the session routes each tree node to a physical
+// handle already bound to that database (session.DatabaseSession.DBFor).
+// Never "fix" this by issuing SET/SELECT DATABASE-style statements.
 func (d postgresDialect) PrepareConn(db execer, dbName string) error {
 	return nil
 }

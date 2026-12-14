@@ -59,11 +59,32 @@ func (a *App) dbProvider(sessionID string) (*session.DatabaseSession, database.P
 	return ds, p, nil
 }
 
+// dbHandle resolves the session, its provider, and the physical handle for
+// the database part of a (possibly composite "db.schema") tree node name.
+// Fan-out types (PostgreSQL family) lazily open one handle per database; all
+// other types resolve to the session's single main handle, where
+// Dialect.PrepareConn carries any database switching.
+func (a *App) dbHandle(sessionID, dbName string) (*session.DatabaseSession, database.Provider, *sql.DB, error) {
+	ds, p, err := a.dbProvider(sessionID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	nodeDB, _ := database.SplitDBNode(dbName)
+	db, err := ds.DBFor(nodeDB)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return ds, p, db, nil
+}
+
 func (a *App) GetDatabases(sessionID string) ([]string, error) {
 	ds, p, err := a.dbProvider(sessionID)
 	if err != nil {
 		return nil, err
 	}
+	// The cluster-wide listing (pg_database on the PostgreSQL family,
+	// SHOW DATABASES on MySQL, ...) is visible from any database, so the
+	// main handle is always the right one here.
 	dbs, err := p.GetDatabases(ds.DB())
 	if err != nil {
 		log.Writef("[GetDatabases] failed: %v", err)
@@ -72,13 +93,15 @@ func (a *App) GetDatabases(sessionID string) ([]string, error) {
 }
 
 // GetSchemas lists the inner schemas of a database for dialects that have
-// them (SQL Server, PostgreSQL); empty for schema-less dialects.
+// them (SQL Server, PostgreSQL); empty for schema-less dialects. The schema
+// catalog is per-database on the PostgreSQL family, so the query must run on
+// the target database's own handle.
 func (a *App) GetSchemas(sessionID string, dbName string) ([]string, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return nil, err
 	}
-	schemas, err := p.GetSchemas(ds.DB(), dbName)
+	schemas, err := p.GetSchemas(db, dbName)
 	if err != nil {
 		log.Writef("[GetSchemas] db=%s failed: %v", dbName, err)
 	}
@@ -86,11 +109,11 @@ func (a *App) GetSchemas(sessionID string, dbName string) ([]string, error) {
 }
 
 func (a *App) GetTables(sessionID string, dbName string) ([]database.TableInfo, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return nil, err
 	}
-	tables, err := p.GetTables(ds.DB(), dbName)
+	tables, err := p.GetTables(db, dbName)
 	if err != nil {
 		log.Writef("[GetTables] failed: %v", err)
 		return nil, err
@@ -107,7 +130,7 @@ func (a *App) GetTables(sessionID string, dbName string) ([]database.TableInfo, 
 // materialized at once; a non-empty query filters by table name (LIKE) for both
 // arbitrary-offset jump loading and full-schema search.
 func (a *App) GetTablePage(sessionID string, dbName string, query string, offset int, limit int) ([]database.TableInfo, int, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -117,7 +140,7 @@ func (a *App) GetTablePage(sessionID string, dbName string, query string, offset
 	if limit <= 0 || limit > 20000 {
 		limit = 200
 	}
-	infos, total, err := p.GetTablePage(ds.DB(), dbName, query, offset, limit)
+	infos, total, err := p.GetTablePage(db, dbName, query, offset, limit)
 	if err != nil {
 		log.Writef("[GetTablePage] db=%s query=%q offset=%d limit=%d failed: %v", dbName, query, offset, limit, err)
 		return nil, 0, err
@@ -126,12 +149,12 @@ func (a *App) GetTablePage(sessionID string, dbName string, query string, offset
 }
 
 func (a *App) GetTableSchema(sessionID string, dbName string, tableName string) (*database.SchemaResult, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	res, err := p.GetTableSchema(ds.DB(), dbName, tableName)
+	res, err := p.GetTableSchema(db, dbName, tableName)
 	log.Writef("[GetTableSchema] db=%s table=%s took=%v err=%v", dbName, tableName, time.Since(start), err)
 	return res, err
 }
@@ -141,7 +164,20 @@ func (a *App) CreateDatabase(sessionID string, dbName string) error {
 	if err != nil {
 		return err
 	}
-	return p.CreateDatabase(ds.DB(), dbName)
+	// The provider runs CREATE DATABASE on the handle it is handed. When the
+	// target database does not exist yet, DBFor cannot connect to it — run on
+	// the session's home handle instead; pg_database is cluster-visible from
+	// any database. Schema-qualified names ("db.schema") target an existing
+	// database's handle: that flow is offered from an existing db node.
+	nodeDB, _ := database.SplitDBNode(dbName)
+	db, err := ds.DBFor(nodeDB)
+	if err != nil {
+		db = ds.DB()
+		if db == nil {
+			return err
+		}
+	}
+	return p.CreateDatabase(db, dbName)
 }
 
 func (a *App) DropDatabase(sessionID string, dbName string) error {
@@ -149,7 +185,16 @@ func (a *App) DropDatabase(sessionID string, dbName string) error {
 	if err != nil {
 		return err
 	}
-	return p.DropDatabase(ds.DB(), dbName)
+	// DROP DATABASE must NOT run on a handle connected to the victim (the
+	// server refuses to drop the database you are connected to). Use the
+	// home handle, then drop any fan-out handle that pointed at the victim —
+	// it would serve stale queries against a dropped database otherwise.
+	if err := p.DropDatabase(ds.DB(), dbName); err != nil {
+		return err
+	}
+	nodeDB, _ := database.SplitDBNode(dbName)
+	ds.CloseFanoutHandle(nodeDB)
+	return nil
 }
 
 // schemaDropper is implemented by providers that manage schemas inside a
@@ -161,7 +206,7 @@ type schemaDropper interface {
 // DropSchema drops the schema part of a composite node name. Providers
 // without a schema concept report unsupported.
 func (a *App) DropSchema(sessionID string, dbName string) error {
-	ds, p, err := a.dbProvider(sessionID)
+	ds, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
@@ -169,60 +214,60 @@ func (a *App) DropSchema(sessionID string, dbName string) error {
 	if !ok {
 		return fmt.Errorf("schema management not supported for %s", ds.DBType())
 	}
-	return sp.DropSchema(ds.DB(), dbName)
+	return sp.DropSchema(db, dbName)
 }
 
 func (a *App) CreateTable(sessionID string, dbName string, tableName string) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.CreateTable(ds.DB(), dbName, tableName)
+	return p.CreateTable(db, dbName, tableName)
 }
 
 func (a *App) DropTable(sessionID string, dbName string, tableName string) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.DropTable(ds.DB(), dbName, tableName)
+	return p.DropTable(db, dbName, tableName)
 }
 
 func (a *App) DropView(sessionID string, dbName string, viewName string) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.DropView(ds.DB(), dbName, viewName)
+	return p.DropView(db, dbName, viewName)
 }
 
 func (a *App) TruncateTable(sessionID string, dbName string, tableName string) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.TruncateTable(ds.DB(), dbName, tableName)
+	return p.TruncateTable(db, dbName, tableName)
 }
 
 func (a *App) ExecuteQuery(sessionID string, dbName string, sql string) (*database.QueryResult, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return nil, err
 	}
-	return database.ExecuteQuery(p, ds.DB(), dbName, sql)
+	return database.ExecuteQuery(p, db, dbName, sql)
 }
 
 func (a *App) ExecuteStatement(sessionID string, dbName string, sql string) (*database.ExecResult, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return nil, err
 	}
-	return database.ExecuteStatement(p, ds.DB(), dbName, sql)
+	return database.ExecuteStatement(p, db, dbName, sql)
 }
 
 func (a *App) DBDefaultTableQuery(sessionID string, dbName string, tableName string, limit int, offset int) (string, error) {
 	log.Writef("[DBDefaultTableQuery] db=%s table=%s entered", dbName, tableName)
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		log.Writef("[DBDefaultTableQuery] db=%s table=%s provider err=%v", dbName, tableName, err)
 		return "", err
@@ -238,96 +283,96 @@ func (a *App) DBDefaultTableQuery(sessionID string, dbName string, tableName str
 	// provider supports it. Lookup failure keeps the plain query.
 	query := p.Dialect().DefaultTableQuery(dbName, tableName, limit, offset)
 	if rw, ok := p.(database.AggregateStateRewriter); ok {
-		query = rw.DefaultTableQueryWithList(dbName, tableName, rw.BrowseSelectList(ds.DB(), dbName, tableName), limit, offset)
+		query = rw.DefaultTableQueryWithList(dbName, tableName, rw.BrowseSelectList(db, dbName, tableName), limit, offset)
 	}
 	log.Writef("[DBDefaultTableQuery] db=%s table=%s done", dbName, tableName)
 	return query, nil
 }
 
 func (a *App) DBPagedTableQuery(sessionID string, dbName string, tableName string, limit int, offset int) (string, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return "", err
 	}
 	query := p.Dialect().PagedTableQuery(dbName, tableName, limit, offset)
 	if rw, ok := p.(database.AggregateStateRewriter); ok {
-		query = rw.PagedTableQueryWithList(dbName, tableName, rw.BrowseSelectList(ds.DB(), dbName, tableName), limit, offset)
+		query = rw.PagedTableQueryWithList(dbName, tableName, rw.BrowseSelectList(db, dbName, tableName), limit, offset)
 	}
 	return query, nil
 }
 
 func (a *App) ExecuteSQLScript(sessionID string, dbName string, script string) (*database.ScriptResult, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return nil, err
 	}
-	return database.ExecuteScript(p, ds.DB(), dbName, script)
+	return database.ExecuteScript(p, db, dbName, script)
 }
 
 func (a *App) DumpTable(sessionID string, dbName string, tableName string, withStructure bool, withData bool) (string, error) {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return "", err
 	}
-	return p.DumpTable(ds.DB(), dbName, tableName, database.DumpOptions{Structure: withStructure, Data: withData})
+	return p.DumpTable(db, dbName, tableName, database.DumpOptions{Structure: withStructure, Data: withData})
 }
 
 func (a *App) CopyTable(sessionID string, dbName string, tableName string, newTableName string) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.CopyTable(ds.DB(), dbName, tableName, newTableName)
+	return p.CopyTable(db, dbName, tableName, newTableName)
 }
 
 func (a *App) DBInsertRow(sessionID string, dbName string, tableName string, values map[string]any) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
 	d := p.Dialect()
-	sql, args, err := d.BuildInsert(ds.DB(), dbName, tableName, values)
+	sql, args, err := d.BuildInsert(db, dbName, tableName, values)
 	if err != nil {
 		return err
 	}
-	return database.ExecViaDialect(ds.DB(), dbName, d, sql, args)
+	return database.ExecViaDialect(db, dbName, d, sql, args)
 }
 
 func (a *App) DBUpdateRow(sessionID string, dbName string, tableName string, set map[string]any, where map[string]any) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
 	d := p.Dialect()
-	sql, args, err := d.BuildUpdate(ds.DB(), dbName, tableName, set, where)
+	sql, args, err := d.BuildUpdate(db, dbName, tableName, set, where)
 	if err != nil {
 		return err
 	}
-	return database.ExecViaDialect(ds.DB(), dbName, d, sql, args)
+	return database.ExecViaDialect(db, dbName, d, sql, args)
 }
 
 func (a *App) DBDeleteRow(sessionID string, dbName string, tableName string, where map[string]any) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
 	d := p.Dialect()
-	sql, args, err := d.BuildDelete(ds.DB(), dbName, tableName, where)
+	sql, args, err := d.BuildDelete(db, dbName, tableName, where)
 	if err != nil {
 		return err
 	}
-	return database.ExecViaDialect(ds.DB(), dbName, d, sql, args)
+	return database.ExecViaDialect(db, dbName, d, sql, args)
 }
 
 func (a *App) DBBrowseTable(sessionID, dbName, tableName string, options database.BrowseOptions) (*database.QueryResult, error) {
 	log.Writef("[DBBrowseTable] ENTER db=%s table=%s filter=%d sort=%d limit=%d offset=%d", dbName, tableName, len(options.Filters), len(options.Sorts), options.Limit, options.Offset)
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		log.Writef("[DBBrowseTable] db=%s table=%s provider err=%v", dbName, tableName, err)
 		return nil, err
 	}
 	start := time.Now()
-	res, err := database.BrowseTable(p, ds.DB(), dbName, tableName, options)
+	res, err := database.BrowseTable(p, db, dbName, tableName, options)
 	log.Writef("[DBBrowseTable] EXIT db=%s table=%s rows=%d took=%v err=%v",
 		dbName, tableName,
 		func() int {
@@ -340,11 +385,11 @@ func (a *App) DBBrowseTable(sessionID, dbName, tableName string, options databas
 }
 
 func (a *App) DBUpdateRowsAtomic(sessionID, dbName, tableName string, updates []database.RowUpdate) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return database.UpdateRowsAtomic(p, ds.DB(), dbName, tableName, updates)
+	return database.UpdateRowsAtomic(p, db, dbName, tableName, updates)
 }
 
 func (a *App) DBPreviewCSV(path string) (*database.CSVPreview, error) {
@@ -360,51 +405,51 @@ func (a *App) DBImportCSV(sessionID, dbName, tableName, path string, mapping []d
 	if err != nil {
 		return 0, err
 	}
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return 0, err
 	}
-	return database.ImportCSV(p, ds.DB(), dbName, tableName, path, mapping)
+	return database.ImportCSV(p, db, dbName, tableName, path, mapping)
 }
 
 func (a *App) AddColumn(sessionID string, dbName string, tableName string, col database.ColumnDef) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.AddColumn(ds.DB(), dbName, tableName, col)
+	return p.AddColumn(db, dbName, tableName, col)
 }
 
 func (a *App) ModifyColumn(sessionID string, dbName string, tableName string, col database.ColumnDef) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.ModifyColumn(ds.DB(), dbName, tableName, col)
+	return p.ModifyColumn(db, dbName, tableName, col)
 }
 
 func (a *App) DropColumn(sessionID string, dbName string, tableName string, colName string) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.DropColumn(ds.DB(), dbName, tableName, colName)
+	return p.DropColumn(db, dbName, tableName, colName)
 }
 
 func (a *App) AddIndex(sessionID string, dbName string, tableName string, idx database.IndexDef) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.AddIndex(ds.DB(), dbName, tableName, idx)
+	return p.AddIndex(db, dbName, tableName, idx)
 }
 
 func (a *App) DropIndexOp(sessionID string, dbName string, tableName string, idxName string, isPrimary bool, autoIncCols []string) error {
-	ds, p, err := a.dbProvider(sessionID)
+	_, p, db, err := a.dbHandle(sessionID, dbName)
 	if err != nil {
 		return err
 	}
-	return p.DropIndex(ds.DB(), dbName, tableName, idxName, isPrimary, autoIncCols)
+	return p.DropIndex(db, dbName, tableName, idxName, isPrimary, autoIncCols)
 }
 
 func (a *App) GetDBCapabilities(sessionID string) (database.DBCapabilities, error) {
